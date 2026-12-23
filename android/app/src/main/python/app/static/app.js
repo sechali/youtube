@@ -336,8 +336,28 @@ document.addEventListener("DOMContentLoaded", () => {
   const singleStopBtn = document.getElementById("single-stop-btn");
   const singleResumeBtn = document.getElementById("single-resume-btn");
   const singleOpenBtn = document.getElementById("single-open-btn");
+  const trimCheckbox = document.getElementById("trim-checkbox");
+  const trimOptionsBox = document.getElementById("trim-options-box");
+  const trimStartInput = document.getElementById("trim-start-input");
+  const trimEndInput = document.getElementById("trim-end-input");
 
   let currentSingleTaskId = null;
+
+  function notifyAndroidDownloadStarted() {
+    try {
+      if (window.AndroidBridge && typeof window.AndroidBridge.onDownloadStarted === "function") {
+        window.AndroidBridge.onDownloadStarted();
+      }
+    } catch {
+      // Abaikan jika bukan di dalam WebView Android
+    }
+  }
+
+  if (trimCheckbox && trimOptionsBox) {
+    trimCheckbox.addEventListener("change", () => {
+      trimOptionsBox.classList.toggle("hidden", !trimCheckbox.checked);
+    });
+  }
 
   downloadBtn.addEventListener("click", async () => {
     const url = urlInput.value.trim();
@@ -348,6 +368,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const isPlaylist = playlistCheckbox.checked;
     const playlistItems = isPlaylist ? playlistItemsInput.value.trim() : null;
+    const isTrim = Boolean(trimCheckbox && trimCheckbox.checked && !isPlaylist);
+    const trimStart = isTrim && trimStartInput ? trimStartInput.value.trim() : "";
+    const trimEnd = isTrim && trimEndInput ? trimEndInput.value.trim() : "";
+
+    if (isTrim && !trimStart && !trimEnd) {
+      showToast("Isi waktu Mulai (Start) atau Selesai (End) untuk memotong durasi.", "error");
+      return;
+    }
 
     const payload = {
       url,
@@ -361,6 +389,8 @@ document.addEventListener("DOMContentLoaded", () => {
       embed_subtitles: document.getElementById("embed-subtitle-checkbox").checked,
       download_playlist: isPlaylist,
       playlist_items: playlistItems,
+      trim_start: trimStart || null,
+      trim_end: trimEnd || null,
     };
 
     try {
@@ -373,6 +403,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!res.ok) throw new Error(data.detail || "Gagal memulai unduhan.");
 
       currentSingleTaskId = data.task_id;
+      notifyAndroidDownloadStarted();
       showToast("Unduhan berhasil dimasukkan ke antrian!", "success");
 
       // Show single progress card
@@ -414,6 +445,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await fetch(`/api/tasks/${currentSingleTaskId}/resume`, { method: "POST" });
       const data = await res.json();
       currentSingleTaskId = data.task_id;
+      notifyAndroidDownloadStarted();
       showToast("Unduhan di-resume!", "success");
       singleResumeBtn.classList.add("hidden");
       singleStopBtn.classList.remove("hidden");
@@ -492,6 +524,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!res.ok) throw new Error(data.detail || "Gagal memulai unduhan batch.");
 
       showToast(`Berhasil menambahkan ${data.total} unduhan ke antrian!`, "success");
+      notifyAndroidDownloadStarted();
       batchUrlsInput.value = "";
       batchCountDisplay.textContent = "0 link terdeteksi";
 
@@ -633,6 +666,11 @@ document.addEventListener("DOMContentLoaded", () => {
                 : ""
             }
             ${
+              t.status === "completed" && t.file_path && !t.is_playlist
+                ? `<button type="button" class="btn btn-sm btn-primary play-task-btn" data-id="${t.task_id}" data-title="${escapeHtml(t.title || t.file_name || "Media")}" data-type="${escapeHtml(t.format_type || "video")}" data-format="${escapeHtml((t.file_format || "").toUpperCase())}">▶ Putar</button>`
+                : ""
+            }
+            ${
               t.status === "completed" && t.file_path
                 ? `<button type="button" class="btn btn-sm btn-outline open-file-btn" data-path="${escapeHtml(t.file_path)}">Buka File</button>`
                 : ""
@@ -657,8 +695,19 @@ document.addEventListener("DOMContentLoaded", () => {
       btn.addEventListener("click", async () => {
         const id = btn.getAttribute("data-id");
         await fetch(`/api/tasks/${id}/resume`, { method: "POST" });
+        notifyAndroidDownloadStarted();
         showToast("Unduhan dilanjutkan kembali.", "success");
         pollTasks();
+      });
+    });
+
+    queueItemsContainer.querySelectorAll(".play-task-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-id");
+        const title = btn.getAttribute("data-title") || "Media";
+        const type = btn.getAttribute("data-type") || "video";
+        const fmt = btn.getAttribute("data-format") || "";
+        openMediaPlayer(title, `/api/tasks/${id}/stream`, `/api/tasks/${id}/file`, type, fmt);
       });
     });
 
@@ -742,6 +791,11 @@ document.addEventListener("DOMContentLoaded", () => {
         <td>
           <div style="display:flex;gap:6px;">
             ${
+              item.status === "completed" && item.file_exists && !item.is_playlist
+                ? `<button type="button" class="btn btn-sm btn-success play-hist-btn" data-id="${item.id}" data-title="${escapeHtml(item.title || item.file_name || "Media")}" data-type="${escapeHtml(item.format_type || "video")}" data-format="${escapeHtml((item.file_format || "").toUpperCase())}" title="Putar di Aplikasi">▶ Putar</button>`
+                : ""
+            }
+            ${
               item.status === "completed" && item.file_exists && item.file_path
                 ? `<button type="button" class="btn btn-sm btn-outline open-hist-btn" data-path="${escapeHtml(item.file_path)}" title="Buka di Windows Explorer">Explorer</button>`
                 : ""
@@ -774,11 +828,22 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     });
 
+    historyTbody.querySelectorAll(".play-hist-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-id");
+        const title = btn.getAttribute("data-title") || "Media";
+        const type = btn.getAttribute("data-type") || "video";
+        const fmt = btn.getAttribute("data-format") || "";
+        openMediaPlayer(title, `/api/history/${id}/stream`, `/api/history/${id}/file`, type, fmt);
+      });
+    });
+
     historyTbody.querySelectorAll(".resume-hist-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const id = btn.getAttribute("data-id");
         try {
           await fetch(`/api/history/${id}/resume`, { method: "POST" });
+          notifyAndroidDownloadStarted();
           showToast("Unduhan dimulai ulang!", "success");
           const queueTabBtn = document.querySelector('[data-tab="queue-tab"]');
           if (queueTabBtn) queueTabBtn.click();
@@ -1182,6 +1247,81 @@ document.addEventListener("DOMContentLoaded", () => {
         loadLogs();
       }
     });
+  });
+
+  // ========================================================================
+  // IN-APP MEDIA PLAYER MODAL
+  // ========================================================================
+  const mediaPlayerModal = document.getElementById("media-player-modal");
+  const mediaPlayerTitle = document.getElementById("media-player-title");
+  const mediaPlayerMeta = document.getElementById("media-player-meta");
+  const closeMediaPlayerBtn = document.getElementById("close-media-player-btn");
+  const mediaPlayerDoneBtn = document.getElementById("media-player-done-btn");
+  const mediaPlayerDownloadLink = document.getElementById("media-player-download-link");
+  const inappVideoPlayer = document.getElementById("inapp-video-player");
+  const inappAudioWrap = document.getElementById("inapp-audio-wrap");
+  const inappAudioPlayer = document.getElementById("inapp-audio-player");
+
+  function openMediaPlayer(title, streamUrl, downloadUrl, formatType, fileFormat) {
+    if (!mediaPlayerModal) return;
+    mediaPlayerTitle.textContent = title || "Pemutar Media";
+    mediaPlayerMeta.textContent = `${(fileFormat || formatType || "MEDIA").toUpperCase()}`;
+    if (mediaPlayerDownloadLink) {
+      mediaPlayerDownloadLink.href = downloadUrl || streamUrl;
+    }
+
+    const audioExts = ["MP3", "M4A", "WAV", "FLAC", "AAC", "OPUS"];
+    const isAudio = formatType === "audio" || audioExts.includes((fileFormat || "").toUpperCase());
+
+    if (isAudio) {
+      inappVideoPlayer.pause();
+      inappVideoPlayer.removeAttribute("src");
+      inappVideoPlayer.load();
+      inappVideoPlayer.classList.add("hidden");
+
+      inappAudioWrap.classList.remove("hidden");
+      inappAudioPlayer.src = streamUrl;
+      inappAudioPlayer.play().catch(() => {});
+    } else {
+      inappAudioPlayer.pause();
+      inappAudioPlayer.removeAttribute("src");
+      inappAudioPlayer.load();
+      inappAudioWrap.classList.add("hidden");
+
+      inappVideoPlayer.classList.remove("hidden");
+      inappVideoPlayer.src = streamUrl;
+      inappVideoPlayer.play().catch(() => {});
+    }
+
+    mediaPlayerModal.classList.remove("hidden");
+  }
+
+  function closeMediaPlayer() {
+    if (!mediaPlayerModal) return;
+    if (inappVideoPlayer) {
+      inappVideoPlayer.pause();
+      inappVideoPlayer.removeAttribute("src");
+      inappVideoPlayer.load();
+    }
+    if (inappAudioPlayer) {
+      inappAudioPlayer.pause();
+      inappAudioPlayer.removeAttribute("src");
+      inappAudioPlayer.load();
+    }
+    mediaPlayerModal.classList.add("hidden");
+  }
+
+  if (closeMediaPlayerBtn) closeMediaPlayerBtn.addEventListener("click", closeMediaPlayer);
+  if (mediaPlayerDoneBtn) mediaPlayerDoneBtn.addEventListener("click", closeMediaPlayer);
+  if (mediaPlayerModal) {
+    mediaPlayerModal.addEventListener("click", (e) => {
+      if (e.target === mediaPlayerModal) closeMediaPlayer();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && mediaPlayerModal && !mediaPlayerModal.classList.contains("hidden")) {
+      closeMediaPlayer();
+    }
   });
 
   // Initial load

@@ -46,6 +46,9 @@ class MainActivity : AppCompatActivity() {
         // 0. Minta Izin Penyimpanan Lengkap agar bisa menulis langsung ke folder publik Download HP
         requestStoragePermissionIfNeeded()
 
+        // 0b. Minta Izin Notifikasi (Android 13+) agar progress download tampil di status bar
+        requestNotificationPermissionIfNeeded()
+
         // 1. Ekstrak binary FFmpeg dari assets ke private internal filesDir agar bisa dieksekusi (chmod +x)
         prepareFfmpegBinary()
 
@@ -87,6 +90,18 @@ class MainActivity : AppCompatActivity() {
                 ),
                 1001
             )
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                    1002
+                )
+            }
         }
     }
 
@@ -154,6 +169,9 @@ class MainActivity : AppCompatActivity() {
         settings.allowFileAccess = true
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
+        settings.mediaPlaybackRequiresUserGesture = false
+
+        webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -275,6 +293,15 @@ class MainActivity : AppCompatActivity() {
             binding.webView.goBack()
         } else {
             super.onBackPressed()
+        }
+    }
+
+    inner class AndroidBridge {
+        @JavascriptInterface
+        fun onDownloadStarted() {
+            runOnUiThread {
+                DownloadForegroundService.start(applicationContext)
+            }
         }
     }
 }

@@ -330,6 +330,32 @@ def _format_duration(seconds: int | float | None) -> str:
     return f"{mins}:{secs:02d}"
 
 
+def _parse_timestamp_to_seconds(ts: str | None) -> int | None:
+    """Parse HH:MM:SS, MM:SS, or raw seconds into integer seconds. Returns None if blank."""
+    if not ts:
+        return None
+    cleaned = ts.strip()
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        return int(cleaned)
+    parts = cleaned.split(":")
+    if len(parts) not in (2, 3) or not all(p.isdigit() for p in parts):
+        raise ValueError(f"Format waktu tidak valid: '{cleaned}'. Gunakan MM:SS atau HH:MM:SS.")
+    nums = [int(p) for p in parts]
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    return nums[0] * 3600 + nums[1] * 60 + nums[2]
+
+
+def _get_ffmpeg_executable() -> str | None:
+    """Return usable ffmpeg executable path (Android native path or system PATH)."""
+    android_ffmpeg = os.environ.get("ANDROID_FFMPEG_PATH")
+    if android_ffmpeg and os.path.isfile(android_ffmpeg):
+        return android_ffmpeg
+    return shutil.which("ffmpeg")
+
+
 def _is_cookie_locked_error(err_str: str) -> bool:
     low = err_str.lower()
     return "could not copy" in low or "cookie database" in low or "permission denied" in low
@@ -689,11 +715,19 @@ def start_download(
     embed_subtitles: bool = False,
     download_playlist: bool = False,
     playlist_items: str | None = None,
+    trim_start: str | None = None,
+    trim_end: str | None = None,
     output_dir: str | None = None,
     resume_task_dir: str | None = None,
     batch_id: str | None = None,
 ) -> str:
     """Queue a background download task and return its task_id."""
+    # Validasi format waktu trim lebih awal agar user mendapat pesan error cepat
+    start_sec = _parse_timestamp_to_seconds(trim_start)
+    end_sec = _parse_timestamp_to_seconds(trim_end)
+    if start_sec is not None and end_sec is not None and end_sec <= start_sec:
+        raise ValueError("Waktu selesai (End) harus lebih besar dari waktu mulai (Start).")
+
     task_id = uuid.uuid4().hex[:12]
     base_dir = Path(output_dir).resolve() if output_dir else get_download_dir()
     base_dir.mkdir(parents=True, exist_ok=True)
@@ -730,6 +764,8 @@ def start_download(
             "embed_subtitles": embed_subtitles,
             "is_playlist": download_playlist,
             "playlist_items": playlist_items,
+            "trim_start": trim_start,
+            "trim_end": trim_end,
             "playlist_index": 0,
             "playlist_count": 0,
             "output_dir": str(base_dir),
@@ -756,6 +792,8 @@ def start_download(
             embed_subtitles,
             download_playlist,
             playlist_items,
+            start_sec,
+            end_sec,
             str(base_dir),
             task_dir,
             batch_id,
@@ -879,6 +917,8 @@ def _worker_wrapper(
     embed_subtitles: bool,
     download_playlist: bool,
     playlist_items: str | None,
+    trim_start_sec: int | None,
+    trim_end_sec: int | None,
     output_dir: str,
     task_dir: str | None,
     batch_id: str | None,
@@ -908,6 +948,8 @@ def _worker_wrapper(
             embed_subtitles=embed_subtitles,
             download_playlist=download_playlist,
             playlist_items=playlist_items,
+            trim_start_sec=trim_start_sec,
+            trim_end_sec=trim_end_sec,
             output_dir=output_dir,
             task_dir=task_dir,
             batch_id=batch_id,
@@ -927,6 +969,8 @@ def _run_download(
     embed_subtitles: bool,
     download_playlist: bool,
     playlist_items: str | None,
+    trim_start_sec: int | None,
+    trim_end_sec: int | None,
     output_dir: str,
     task_dir: str | None,
     batch_id: str | None,
@@ -1016,8 +1060,10 @@ def _run_download(
     if android_ffmpeg and os.path.isfile(android_ffmpeg):
         ydl_opts["ffmpeg_location"] = android_ffmpeg
         logger.log("INFO", f"Menggunakan FFmpeg Android di: {android_ffmpeg}", "DOWNLOAD")
-    else:
+    elif os.environ.get("ANDROID_INTERNAL_DIR"):
         logger.log("WARN", f"FFmpeg Android belum terdeteksi (ANDROID_FFMPEG_PATH={android_ffmpeg})", "DOWNLOAD")
+
+    if os.environ.get("ANDROID_INTERNAL_DIR") or (android_ffmpeg and os.path.isfile(android_ffmpeg)):
         # YouTube sering memblokir web client di Android (karena ketiadaan JS runtime seperti node/deno).
         # Gunakan extractor-args android & ios mobile client agar tidak terkena 'n challenge' atau 403 Forbidden
         ydl_opts["extractor_args"] = {
@@ -1025,6 +1071,16 @@ def _run_download(
                 "player_client": ["android", "ios", "mweb"]
             }
         }
+
+    # Opsi Video/Audio Trimmer (Potong Durasi)
+    trim_active = (not download_playlist) and (trim_start_sec is not None or trim_end_sec is not None)
+    if trim_active:
+        from yt_dlp.utils import download_range_func
+        s_val = trim_start_sec if trim_start_sec is not None else 0
+        e_val = trim_end_sec if trim_end_sec is not None else float("inf")
+        ydl_opts["download_ranges"] = download_range_func(None, [(s_val, e_val)])
+        ydl_opts["force_keyframes_at_cuts"] = True
+        logger.log("INFO", f"Trimmer aktif: {s_val}s -> {'akhir' if e_val == float('inf') else f'{e_val}s'}", "TRIM")
 
     _apply_cookie_opts(ydl_opts)
 
@@ -1211,6 +1267,37 @@ def _run_download(
                         candidate = candidate.with_suffix(f".{chosen_file_format}")
                     if candidate.exists():
                         final_file = candidate
+
+        # Jika menggunakan fallback direct stream (mis. TikTok) dan Trimmer aktif, potong dengan FFmpeg
+        if trim_active and final_file and final_file.exists() and info is None:
+            ffmpeg_exe = _get_ffmpeg_executable()
+            if ffmpeg_exe:
+                trimmed_path = final_file.with_name(f"{final_file.stem}_trim{final_file.suffix}")
+                cmd = [ffmpeg_exe, "-y"]
+                if trim_start_sec is not None:
+                    cmd.extend(["-ss", str(trim_start_sec)])
+                cmd.extend(["-i", str(final_file)])
+                if trim_end_sec is not None:
+                    if trim_start_sec is not None:
+                        cmd.extend(["-t", str(trim_end_sec - trim_start_sec)])
+                    else:
+                        cmd.extend(["-to", str(trim_end_sec)])
+                cmd.extend(["-c", "copy", str(trimmed_path)])
+                try:
+                    _update_task(task_id, status="processing", status_text="Memotong durasi (FFmpeg)...", progress=99.0)
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                    if res.returncode == 0 and trimmed_path.exists() and trimmed_path.stat().st_size > 0:
+                        final_file.unlink(missing_ok=True)
+                        final_file = trimmed_path
+                        logger.log("INFO", f"Trim FFmpeg berhasil: {final_file.name}", "TRIM")
+                    else:
+                        trimmed_path.unlink(missing_ok=True)
+                        logger.log("WARN", f"Trim FFmpeg gagal: {(res.stderr or '')[:200]}", "TRIM")
+                except Exception as trim_exc:
+                    trimmed_path.unlink(missing_ok=True)
+                    logger.log("WARN", f"Trim FFmpeg exception: {trim_exc}", "TRIM")
+            else:
+                logger.log("WARN", "Trimmer dilewati pada fallback TikTok karena FFmpeg tidak ditemukan.", "TRIM")
 
         file_name = final_file.name if final_file and final_file.exists() else None
         file_path = str(final_file) if final_file and final_file.exists() else None

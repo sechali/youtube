@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mimetypes
 import shutil
 import threading
 from contextlib import asynccontextmanager
@@ -46,6 +47,8 @@ class DownloadRequest(BaseModel):
     embed_subtitles: bool = False
     download_playlist: bool = False
     playlist_items: str | None = None
+    trim_start: str | None = None
+    trim_end: str | None = None
     output_dir: str | None = None
 
 
@@ -110,6 +113,8 @@ def start_media_download(req: DownloadRequest):
         embed_subtitles=req.embed_subtitles,
         download_playlist=req.download_playlist,
         playlist_items=req.playlist_items,
+        trim_start=req.trim_start,
+        trim_end=req.trim_end,
         output_dir=req.output_dir,
     )
     return {"task_id": task_id}
@@ -385,6 +390,63 @@ def download_file(file_name: str):
     if target.parent != downloader.DOWNLOADS_DIR.resolve() or not target.is_file():
         raise HTTPException(status_code=404, detail="File tidak ditemukan.")
     return FileResponse(path=target, filename=safe_name, media_type="application/octet-stream")
+
+
+def _inline_media_response(target: Path) -> FileResponse:
+    """Serve a video/audio file inline with guessed MIME type for in-app HTML5 playback."""
+    mime_type, _ = mimetypes.guess_type(str(target))
+    if not mime_type:
+        ext = target.suffix.lower()
+        fallback = {
+            ".mp4": "video/mp4",
+            ".webm": "video/webm",
+            ".mkv": "video/x-matroska",
+            ".mp3": "audio/mpeg",
+            ".m4a": "audio/mp4",
+            ".wav": "audio/wav",
+            ".flac": "audio/flac",
+            ".aac": "audio/aac",
+            ".opus": "audio/ogg",
+        }
+        mime_type = fallback.get(ext, "application/octet-stream")
+    return FileResponse(
+        path=target,
+        media_type=mime_type,
+        headers={"Content-Disposition": "inline"},
+    )
+
+
+@app.get("/api/tasks/{task_id}/stream")
+def stream_task_media(task_id: str):
+    """Stream a completed task's media file inline for the in-app player."""
+    task = downloader.get_task(task_id)
+    if not task or not task.get("file_path"):
+        raise HTTPException(status_code=404, detail="File tidak ditemukan.")
+    target = Path(task["file_path"]).resolve()
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="File fisik tidak ditemukan.")
+    return _inline_media_response(target)
+
+
+@app.get("/api/history/{item_id}/stream")
+def stream_history_media(item_id: int):
+    """Stream a completed history item's media file inline for the in-app player."""
+    item = database.get_history_item(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Riwayat tidak ditemukan.")
+    fpath = item.get("file_path")
+    target = Path(fpath).resolve() if fpath else None
+    if not target or not target.is_file():
+        fname = item.get("file_name")
+        if fname:
+            for base in (downloader.get_download_dir(), downloader.DOWNLOADS_DIR):
+                candidate = (base / Path(fname).name).resolve()
+                if candidate.is_file():
+                    target = candidate
+                    break
+    if not target or not target.is_file():
+        raise HTTPException(status_code=404, detail="File fisik sudah dihapus atau dipindahkan.")
+    return _inline_media_response(target)
 
 
 @app.get("/api/logs")
