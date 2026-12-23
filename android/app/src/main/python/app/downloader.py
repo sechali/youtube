@@ -356,6 +356,27 @@ def _get_ffmpeg_executable() -> str | None:
     return shutil.which("ffmpeg")
 
 
+class _YtdlpLogger:
+    """Forward yt-dlp warnings and errors into the in-app diagnostics logger."""
+
+    def __init__(self, category: str = "YTDLP") -> None:
+        self.category = category
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        if msg:
+            logger.log("WARN", msg, self.category)
+
+    def error(self, msg: str) -> None:
+        if msg:
+            logger.log("ERROR", msg, self.category)
+
+
 def _is_cookie_locked_error(err_str: str) -> bool:
     low = err_str.lower()
     return "could not copy" in low or "cookie database" in low or "permission denied" in low
@@ -411,17 +432,11 @@ def inspect_url(url: str) -> dict[str, Any]:
         "skip_download": True,
         "socket_timeout": 30,
         "retries": 5,
-        "ignoreerrors": True,
+        # Hanya abaikan error item pada playlist; untuk single video tampilkan error asli agar mudah didiagnosa
+        "ignoreerrors": True if has_playlist_param else False,
         "nocheckcertificate": True,  # Bypass SSL check pada Android OpenSSL sandbox
-        "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        "logger": _YtdlpLogger("INSPECT"),
     }
-    # Jika berjalan di Android, tambahkan player_client khusus YouTube
-    if os.environ.get("ANDROID_FFMPEG_PATH") or os.environ.get("ANDROID_INTERNAL_DIR"):
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android", "ios", "mweb"]
-            }
-        }
     _apply_cookie_opts(ydl_opts)
 
     logger.log("INFO", f"Inspeksi URL: {url}", "INSPECT")
@@ -1049,28 +1064,20 @@ def _run_download(
         "extractor_retries": 5,
         "ignoreerrors": "only_download" if download_playlist else False,
         "nocheckcertificate": True,  # Mengatasi SSL: CERTIFICATE_VERIFY_FAILED di sandbox Android untuk TikTok/IG/FB/Twitter
-        "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        "logger": _YtdlpLogger("DOWNLOAD"),
         "outtmpl": str(target_dir / "%(title).80s [%(id)s].%(ext)s"),
         "windowsfilenames": True,
         "progress_hooks": [progress_hook],
         "postprocessor_hooks": [postprocessor_hook],
     }
-    # Jika berjalan di Android, set lokasi binary ffmpeg dan extractor-args mobile client
+    # Jika berjalan di Android, set lokasi binary ffmpeg eksplisit.
+    # Biarkan yt-dlp memakai default player_client agar tidak terkena error SABR "Only images are available".
     android_ffmpeg = os.environ.get("ANDROID_FFMPEG_PATH")
     if android_ffmpeg and os.path.isfile(android_ffmpeg):
         ydl_opts["ffmpeg_location"] = android_ffmpeg
         logger.log("INFO", f"Menggunakan FFmpeg Android di: {android_ffmpeg}", "DOWNLOAD")
     elif os.environ.get("ANDROID_INTERNAL_DIR"):
         logger.log("WARN", f"FFmpeg Android belum terdeteksi (ANDROID_FFMPEG_PATH={android_ffmpeg})", "DOWNLOAD")
-
-    if os.environ.get("ANDROID_INTERNAL_DIR") or (android_ffmpeg and os.path.isfile(android_ffmpeg)):
-        # YouTube sering memblokir web client di Android (karena ketiadaan JS runtime seperti node/deno).
-        # Gunakan extractor-args android & ios mobile client agar tidak terkena 'n challenge' atau 403 Forbidden
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android", "ios", "mweb"]
-            }
-        }
 
     # Opsi Video/Audio Trimmer (Potong Durasi)
     trim_active = (not download_playlist) and (trim_start_sec is not None or trim_end_sec is not None)
